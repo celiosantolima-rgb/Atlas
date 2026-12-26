@@ -1,4 +1,4 @@
-// ATLAS FINANCE AI - v0.8 (app instalável, escolha de quem responde, pesquisa online, preços com reserva)
+// ATLAS FINANCE AI - v0.9 (escritório com humanoides, arquivo de conversas, teste das buscas)
 // Obrigatório: binding D1 "DB" e Secret "SENHA" (12 caracteres ou mais).
 // Pesquisa online: notícias sem chave; opcional Secret TAVILY_KEY para pesquisar a web inteira.
 // IA: binding Workers AI "AI". Opcional: AI_PROVIDER ("anthropic" ou "openai"), AI_MODEL e AI_API_KEY.
@@ -120,10 +120,60 @@ async function buscarCriptosReserva() {
   }).join("\n");
 }
 
-// Tenta CoinGecko, depois CoinPaprika e, por último, os preços salvos (com o horário).
+const MOEDAS = { BTC: "Bitcoin", ETH: "Ethereum", SOL: "Solana", XRP: "XRP", BNB: "BNB", ADA: "Cardano", DOGE: "Dogecoin", LINK: "Chainlink" };
+const pedirJson = async (url) => {
+  const r = await fetch(url, { headers: { accept: "application/json", "user-agent": "Mozilla/5.0 (atlas)" } });
+  if (!r.ok) throw new Erro(502, `código ${r.status}`);
+  return r.json();
+};
+
+async function buscarMercadoBitcoin() {
+  const lista = await pedirJson("https://api.mercadobitcoin.net/api/v4/tickers?symbols=" + Object.keys(MOEDAS).map((m) => m + "-BRL").join(","));
+  return lista.filter((c) => Number(c.last) > 0).map((c) => {
+    const sigla = String(c.pair).split("-")[0];
+    const dia = Number(c.open) > 0 ? ((c.last / c.open - 1) * 100).toFixed(1) + "%" : "sem dado";
+    return `${MOEDAS[sigla] || sigla} (${sigla}): R$ ${Number(c.last)}; 24h ${dia}`;
+  }).join("\n");
+}
+
+async function buscarBinance() {
+  const pares = JSON.stringify(["BTC", "ETH", "SOL", "XRP", "BNB"].map((m) => m + "BRL"));
+  const lista = await pedirJson("https://data-api.binance.vision/api/v3/ticker/24hr?symbols=" + encodeURIComponent(pares));
+  return lista.map((c) => {
+    const sigla = c.symbol.replace(/BRL$/, "");
+    return `${MOEDAS[sigla]} (${sigla}): R$ ${Number(c.lastPrice)}; 24h ${Number(c.priceChangePercent).toFixed(1)}%`;
+  }).join("\n");
+}
+
+const fontesDePreco = (env) => [["CoinGecko", () => buscarCriptos(env)], ["Mercado Bitcoin", buscarMercadoBitcoin], ["Binance", buscarBinance], ["CoinPaprika", buscarCriptosReserva]];
+
+async function diagnostico(env) {
+  const linhas = [];
+  for (const [nome, buscar] of fontesDePreco(env)) {
+    try { linhas.push((await buscar()) ? `${nome}: OK` : `${nome}: veio vazio`); }
+    catch (e) { linhas.push(`${nome}: FALHOU (${e.message})`); }
+  }
+  const noticias = await pesquisar(env, "bitcoin");
+  linhas.push(noticias.length ? `Pesquisa online: OK (${noticias.length} resultados)` : "Pesquisa online: FALHOU (sem resultados)");
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS diagnostico (id INTEGER PRIMARY KEY AUTOINCREMENT, texto TEXT NOT NULL, quando TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").run();
+  await env.DB.prepare("INSERT INTO diagnostico (texto) VALUES (?)").bind(linhas.join("\n")).run();
+  return linhas.join("\n");
+}
+
+// Cotação escrita pelo sistema (não pela IA) das moedas citadas na pergunta.
+function cotacaoCitada(precos, pergunta) {
+  const citadas = precos.dados.split("\n").filter((l) => {
+    const m = l.match(/^(.+?) \((\w+)\):/);
+    return m && new RegExp(`(^|[^\\p{L}])(${m[1]}|${m[2]})($|[^\\p{L}])`, "iu").test(pergunta);
+  });
+  if (!citadas.length) return "";
+  return `\n\nCotação (${precos.fonte}, ${precos.quando}${precos.antigo ? ", salva" : ""}):\n` + citadas.map((l) => l.split("; valor de mercado")[0]).join("\n");
+}
+
+// Tenta cada fonte e, por último, os preços salvos (com o horário).
 async function obterPrecos(env) {
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS precos (id INTEGER PRIMARY KEY, fonte TEXT NOT NULL, dados TEXT NOT NULL, quando TEXT NOT NULL)").run();
-  for (const [fonte, buscar] of [["CoinGecko", () => buscarCriptos(env)], ["CoinPaprika", buscarCriptosReserva]]) {
+  for (const [fonte, buscar] of fontesDePreco(env)) {
     try {
       const dados = await buscar();
       if (!dados) continue;
@@ -138,21 +188,24 @@ async function obterPrecos(env) {
 }
 
 async function contextoMercado(env, pergunta) {
-  if (!falaDeMercado(pergunta)) return "";
+  if (!falaDeMercado(pergunta)) return { texto: "", cotacao: "" };
   try {
     const p = await obterPrecos(env);
-    return (p.antigo
+    return { cotacao: cotacaoCitada(p, pergunta), texto: (p.antigo
       ? `As fontes de preços falharam agora. Estes são os últimos preços salvos, de ${p.quando} (${p.fonte}). Avise que não são de agora:\n`
-      : `Preços de criptomoedas buscados agora no ${p.fonte}:\n`) + p.dados;
+      : `Preços de criptomoedas buscados agora no ${p.fonte}:\n`) + p.dados };
   } catch (e) {
     console.log("Mercado", e.message);
-    return "A busca de preços de criptomoedas falhou agora. Só mencione isso se o pedido depender de cotação.";
+    return { cotacao: "", texto: "A busca de preços de criptomoedas falhou agora. Só mencione isso se o pedido depender de cotação." };
   }
 }
 
 // Pesquisa online. Sem chave: notícias (Google Notícias, com Bing de reserva). Com TAVILY_KEY: web inteira.
 async function pesquisar(env, consulta) {
-  const q = String(consulta).replace(/^Para: [^\n]*\n\n/, "").replace(/\s+/g, " ").trim().slice(0, 200);
+  const comuns = new Set("a o as os um uma de do da dos das no na nos nas em e é que como esta está estão agora hoje qual quais me eu você voce vocês sobre por favor para com presidente veja quero quer saber pode diga fale sua seu minha meu isso esse essa".split(" "));
+  const original = String(consulta).replace(/^Para: [^\n]*\n\n/, "").replace(/\s+/g, " ").trim();
+  const chaves = original.split(/[^\p{L}\p{N}$.-]+/u).filter((w) => w && !comuns.has(w.toLowerCase())).slice(0, 8).join(" ");
+  const q = (chaves || original).slice(0, 200);
   if (!q) return [];
   if (env.TAVILY_KEY) {
     try {
@@ -196,6 +249,8 @@ async function contextoOnline(env, consulta) {
   };
 }
 
+const FALHA_ANTIGA = /busca de preços[^.]*(problema|falh)|não posso (acessar|buscar)/i;
+
 // Sala de reunião: um agente por vez, vendo o que os colegas já disseram.
 
                                                                                                                                                                                                                                                         async function reuniao(env, agente, texto, abrir, para, fechar) {
@@ -207,15 +262,16 @@ if (!texto) {
   if (!pedido) throw new Erro(400, "Ainda não há mensagem sua para este agente.");
   texto = pedido.texto.replace(/^Para: [^\n]*\n\n/, "");
 }
-                                                                                                                                                                                                                                                              const ata = (await ultimas(env, "sala", 12))
+                                                                                                                                                                                                                                                              const ata = (await ultimas(env, "sala", 12)).filter((m) => m.autor === "usuario" || !FALHA_ANTIGA.test(m.texto))
                                                                                                                                                                                                                                                                   .map((m) => (m.autor === "usuario" ? "PRESIDENTE: " : "") + m.texto.slice(0, 1500)).join("\n\n");
                                                                                                                                                                                                                                                                     const a = AGENTES[agente];
                                                                                                                                                                                                                                                                       const fecho = agente === "a2" && fechar ? " Você fecha a reunião: resuma em poucas linhas o que cada colega disse, o parecer do Diretor e os próximos passos." : "";
                                                                                                                                                                                                                                                                         const online = await contextoOnline(env, texto);
+const mercado = await contextoMercado(env, texto);
 const fala = await perguntarIA(env,
-                                                                                                                                                                                                                                                                            `Você é ${a.nome}, do ATLAS, numa reunião com toda a equipe. ${a.papel} ${REGRAS} Fale só pela sua função, sem repetir os colegas e sem escrever falas deles.${fecho}\n\n${await contextoMercado(env, texto)}\n\n${online.texto}`,
+                                                                                                                                                                                                                                                                            `Você é ${a.nome}, do ATLAS, numa reunião com toda a equipe. ${a.papel} ${REGRAS} Fale só pela sua função, sem repetir os colegas e sem escrever falas deles.${fecho}\n\n${mercado.texto}\n\n${online.texto}`,
                                                                                                                                                                                                                                                                                 [{ role: "user", content: `Ata recente:\n${ata}\n\nPedido atual do Presidente: ${texto}\n\nDê agora a sua contribuição.` }]);
-                                                                                                                                                                                                                                                                                  const resposta = `${a.nome.toUpperCase()}\n${fala}${online.fontes}`;
+                                                                                                                                                                                                                                                                                  const resposta = `${a.nome.toUpperCase()}\n${fala}${mercado.cotacao}${online.fontes}`;
                                                                                                                                                                                                                                                                                     await gravar.bind("sala", "agente", resposta).run();
                                                                                                                                                                                                                                                                                       return resposta;
                                                                                                                                                                                                                                                                                       }
@@ -283,7 +339,7 @@ const dados = (precos.antigo ? `ATENÇÃO: preços salvos de ${precos.quando}, n
 
                                                                                                                                                                                                                                                                                                                                                                                                                         // Descarta respostas antigas de recusa, para o agente não repetir.
                                                                                                                                                                                                                                                                                                                                                                                                                             const salvas = await ultimas(env, agente, 20);
-                                                                                                                                                                                                                                                                                                                                                                                                                                const recusa = /não posso (acessar|buscar)/i;
+                                                                                                                                                                                                                                                                                                                                                                                                                                const recusa = FALHA_ANTIGA;
                                                                                                                                                                                                                                                                                                                                                                                                                                     const antigas = salvas.filter((m, i) => !recusa.test(m.texto) && !(salvas[i + 1] && recusa.test(salvas[i + 1].texto)));
                                                                                                                                                                                                                                                                                                                                                                                                                                         while (antigas.length && antigas[0].autor !== "usuario") antigas.shift();
                                                                                                                                                                                                                                                                                                                                                                                                                                             const mensagens = antigas.map((m) => ({ role: m.autor === "usuario" ? "user" : "assistant", content: m.texto }));
@@ -291,14 +347,38 @@ const dados = (precos.antigo ? `ATENÇÃO: preços salvos de ${precos.quando}, n
                                                                                                                                                                                                                                                                                                                                                                                                                                                     const a = AGENTES[agente];
                                                                                                                                                                                                                                                                                                                                                                                                                                                         const mercado = await contextoMercado(env, texto);
                                                                                                                                                                                                                                                                                                                                                                                                                                                             const online = await contextoOnline(env, texto);
-const resposta = (await perguntarIA(env, `Você é ${a.nome}, do ATLAS. ${a.papel} ${REGRAS}\n\n${mercado}\n\n${online.texto}`, mensagens)) + online.fontes;
+const resposta = (await perguntarIA(env, `Você é ${a.nome}, do ATLAS. ${a.papel} ${REGRAS}\n\n${mercado.texto}\n\n${online.texto}`, mensagens)) + mercado.cotacao + online.fontes;
 
                                                                                                                                                                                                                                                                                                                                                                                                                                                                 const gravar = env.DB.prepare("INSERT INTO mensagens (agente, autor, texto) VALUES (?, ?, ?)");
                                                                                                                                                                                                                                                                                                                                                                                                                                                                     await env.DB.batch([gravar.bind(agente, "usuario", texto), gravar.bind(agente, "agente", resposta)]);
                                                                                                                                                                                                                                                                                                                                                                                                                                                                         return json({ resposta });
                                                                                                                                                                                                                                                                                                                                                                                                                                                                           }
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                            if (rota === "POST /api/enviar") {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                            if (rota === "GET /api/diagnostico") return json({ resultado: await diagnostico(env) });
+
+if (rota.endsWith("/api/arquivar") || url.pathname.startsWith("/api/arquivo")) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS arquivos (id INTEGER PRIMARY KEY AUTOINCREMENT, origem TEXT NOT NULL, titulo TEXT NOT NULL, criado_em TEXT NOT NULL)").run();
+  if (rota === "POST /api/arquivar") {
+    const origem = corpo.agente;
+    if (origem !== "sala" && !Object.hasOwn(AGENTES, origem)) throw new Erro(400, "Agente inválido.");
+    const primeira = (await env.DB.prepare("SELECT texto FROM mensagens WHERE agente = ? AND autor = 'usuario' ORDER BY id LIMIT 1").bind(origem).all()).results[0];
+    if (!primeira) throw new Erro(400, "Não há conversa para arquivar.");
+    const nome = origem === "sala" ? "Sala" : AGENTES[origem].nome;
+    const titulo = nome + ": " + primeira.texto.replace(/^Para: [^\n]*\n\n/, "").slice(0, 60);
+    const quando = new Date().toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" });
+    const novo = await env.DB.prepare("INSERT INTO arquivos (origem, titulo, criado_em) VALUES (?, ?, ?)").bind(origem, titulo, quando).run();
+    await env.DB.prepare("UPDATE mensagens SET agente = ? WHERE agente = ?").bind("arq" + novo.meta.last_row_id, origem).run();
+    return json({ ok: true });
+  }
+  if (rota === "GET /api/arquivos") return json((await env.DB.prepare("SELECT id, titulo, criado_em FROM arquivos ORDER BY id DESC LIMIT 50").all()).results);
+  if (rota === "GET /api/arquivo") {
+    const id = Number(url.searchParams.get("id"));
+    if (!Number.isInteger(id) || id < 1) throw new Erro(400, "Arquivo inválido.");
+    return json(await ultimas(env, "arq" + id, 200));
+  }
+}
+
+if (rota === "POST /api/enviar") {
   const texto = typeof corpo.texto === "string" ? corpo.texto.trim() : "";
   if (!texto || texto.length > 4000) throw new Erro(400, "Escreva de 1 a 4000 caracteres.");
   const salvo = destinatarios(corpo.para) + texto;
@@ -336,17 +416,28 @@ if (rota === "POST /api/reuniao") {
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         #log div{white-space:pre-wrap;padding:10px;border-radius:8px;margin:8px 0;background:#1e293b}
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         #log .usuario{background:#1d4ed8}
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         [hidden]{display:none}
-#equipe{display:flex;flex-wrap:wrap;gap:6px}
-#equipe button{width:auto;margin:0;background:#1e293b;color:#e2e8f0}
-#equipe button.on{background:#16a34a;color:#fff;border-color:#4ade80}
+#equipe{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;padding:10px;border-radius:14px;background:linear-gradient(#1e293b,#111c33);border:1px solid #334155}
+#equipe button{margin:0;padding:8px 4px;background:#0f172a;color:#e2e8f0;border:2px solid #334155;border-radius:12px;font-size:12px;line-height:1.25}
+#equipe button.on{border-color:#4ade80;box-shadow:0 0 10px #16a34a88}
+#equipe img{width:72px;height:72px;border-radius:50%;object-fit:cover;display:block;margin:0 auto 4px;animation:respira 4s ease-in-out infinite}
+#equipe small{display:block;color:#94a3b8;margin-top:2px}
+#equipe small::before{content:"● ";color:#4ade80}
+#equipe button.falando{border-color:#60a5fa;box-shadow:0 0 16px #3b82f6}
+#equipe button.falando img{animation:fala .5s ease-in-out infinite alternate}
+#equipe button.falando small{color:#93c5fd}
+#equipe .todos{display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:bold}
+@keyframes respira{50%{transform:translateY(-2px)}}
+@keyframes fala{to{transform:scale(1.08)}}
+#log .foto{width:40px;height:40px;border-radius:50%;object-fit:cover;vertical-align:middle;margin-right:8px}
+.barra{display:flex;gap:8px}.barra button{background:#334155;font-size:14px}
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         </style></head><body>
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <h2>ATLAS v0.8</h2>
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <h2>ATLAS v0.9 · Escritório</h2>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <form id="entrar"><input id="senha" type="password" placeholder="Senha" required><button>Entrar</button></form>
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <div id="app" hidden><button id="radar" type="button">Radar de criptomoedas</button><select id="agente"></select><div id="equipe"></div><div id="log"></div>
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <div id="app" hidden><button id="radar" type="button">Radar de criptomoedas</button><select id="agente"></select><div id="equipe"></div><div class="barra"><button id="arquivar" type="button">Arquivar conversa</button><button id="arquivos" type="button">Arquivos</button><button id="testar" type="button">Testar buscas</button></div><div id="lista"></div><div id="log"></div>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <form id="enviar"><textarea id="texto" rows="3" maxlength="4000" placeholder="Sua mensagem" required></textarea><button id="botao">Enviar e responder agora</button></form>
 <div id="extras"><button id="so" type="button">Só enviar (responder depois)</button><button id="pedir" type="button">Pedir resposta agora</button></div></div>
 <button id="instalar" type="button" hidden>Instalar como app</button>
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <p id="aviso"></p>
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <p id="aviso" style="white-space:pre-wrap"></p>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <script>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         let token = "";
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         const $ = (id) => document.getElementById(id);
@@ -358,9 +449,16 @@ if (rota === "POST /api/reuniao") {
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       if (!r.ok) throw new Error(d.erro);
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         return d;
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         }
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        function mostrar(autor, texto) {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        let time = [];
+function mostrar(autor, texto) {
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           const e = document.createElement("div");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            e.className = autor; e.textContent = texto; $("log").appendChild(e);
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            e.className = autor; e.textContent = texto;
+if (autor === "agente") {
+  const primeira = texto.split("\\n")[0];
+  const dono = time.find((a) => a.nome.toUpperCase() === primeira) || time.find((a) => a.id === $("agente").value);
+  if (dono) { const img = document.createElement("img"); img.src = "/rosto/" + dono.id; img.alt = dono.nome; img.className = "foto"; e.prepend(img); }
+}
+$("log").appendChild(e);
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               e.scrollIntoView({ block: "nearest" });
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               }
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               async function historico() {
@@ -377,6 +475,7 @@ if (rota === "POST /api/reuniao") {
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 token = (await chamar("/api/login", { senha: $("senha").value })).token;
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     $("agente").add(new Option("Sala de reunião (todos veem)", "sala"));
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         const equipe = await chamar("/api/agentes");
+time = equipe;
 equipe.forEach((a) => $("agente").add(new Option("Privado: " + a.nome, a.id)));
 montarEquipe(equipe);
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             $("entrar").hidden = true; $("app").hidden = false;
@@ -384,24 +483,60 @@ montarEquipe(equipe);
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   } catch (e) { avisar(e); }
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   };
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   $("agente").onchange = () => { modo(); historico().catch(avisar); };
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  const travar = (v) => { $("botao").disabled = $("radar").disabled = $("agente").disabled = $("so").disabled = $("pedir").disabled = v; };
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  const travar = (v) => { if (!v) trabalhando(""); $("arquivar").disabled = $("arquivos").disabled = $("testar").disabled = v; $("botao").disabled = $("radar").disabled = $("agente").disabled = $("so").disabled = $("pedir").disabled = v; };
 const escolhidos = () => ["a3", "a4", "a5", "a1", "a2"].filter((id) => document.querySelector('#equipe [data-id="' + id + '"].on'));
 function modo() { const sala = $("agente").value === "sala"; $("equipe").hidden = !sala; $("extras").hidden = !sala; }
 function montarEquipe(equipe) {
   const botoes = () => [...document.querySelectorAll("#equipe [data-id]")];
   const criar = (nome, acao) => { const b = document.createElement("button"); b.type = "button"; b.textContent = nome; b.onclick = () => acao(b); $("equipe").appendChild(b); return b; };
   $("equipe").replaceChildren();
-  criar("Todos", () => { const ligar = botoes().some((b) => !b.classList.contains("on")); botoes().forEach((b) => b.classList.toggle("on", ligar)); });
-  equipe.forEach((a) => { const b = criar(a.nome, (x) => x.classList.toggle("on")); b.dataset.id = a.id; b.className = "on"; });
+  const todos = criar("Todos", () => { const ligar = botoes().some((b) => !b.classList.contains("on")); botoes().forEach((b) => b.classList.toggle("on", ligar)); });
+  equipe.forEach((a) => {
+    const b = criar("", (x) => x.classList.toggle("on")); b.dataset.id = a.id; b.className = "on";
+    const img = document.createElement("img"); img.src = "/rosto/" + a.id; img.alt = "";
+    const estado = document.createElement("small"); estado.textContent = "disponível";
+    b.append(img, a.nome, estado);
+  });
+  if (todos) todos.className = "todos";
+}
+function trabalhando(id) {
+  document.querySelectorAll("#equipe [data-id]").forEach((b) => {
+    const ativo = b.dataset.id === id;
+    b.classList.toggle("falando", ativo); b.querySelector("small").textContent = ativo ? "trabalhando..." : "disponível";
+  });
 }
 async function responder(ids, texto) {
   for (let i = 0; i < ids.length; i++) {
     $("aviso").textContent = "Equipe falando " + (i + 1) + " de " + ids.length + "...";
+    trabalhando(ids[i]);
     const novo = texto !== "" && i === 0;
     const d = await chamar("/api/reuniao", { agente: ids[i], texto, abrir: novo, para: ids, fechar: ids.length > 1 });
     if (novo) { await historico(); $("texto").value = ""; } else mostrar("agente", d.resposta);
   }
 }
+$("arquivar").onclick = async () => {
+  if (!confirm("Arquivar esta conversa? Ela sai da tela e fica em Arquivos.")) return;
+  try { await chamar("/api/arquivar", { agente: $("agente").value }); $("lista").replaceChildren(); await historico(); $("aviso").textContent = "Conversa arquivada."; } catch (e) { avisar(e); }
+};
+$("arquivos").onclick = async () => {
+  if ($("lista").childElementCount) { $("lista").replaceChildren(); return historico().catch(avisar); }
+  try {
+    const itens = await chamar("/api/arquivos");
+    if (!itens.length) { $("aviso").textContent = "Nenhuma conversa arquivada."; return; }
+    itens.forEach((a) => {
+      const b = document.createElement("button"); b.type = "button"; b.textContent = a.criado_em + " - " + a.titulo;
+      b.onclick = async () => {
+        try { const msgs = await chamar("/api/arquivo?id=" + a.id); $("log").replaceChildren(); msgs.forEach((m) => mostrar(m.autor, m.texto)); $("aviso").textContent = "Arquivo aberto. Toque em Arquivos para voltar."; } catch (e) { avisar(e); }
+      };
+      $("lista").appendChild(b);
+    });
+  } catch (e) { avisar(e); }
+};
+$("testar").onclick = async () => {
+  travar(true); $("aviso").textContent = "Testando as fontes...";
+  try { $("aviso").textContent = (await chamar("/api/diagnostico")).resultado; } catch (e) { avisar(e); }
+  travar(false);
+};
 $("so").onclick = async () => {
   const texto = $("texto").value.trim(), para = escolhidos();
   if (!texto || !para.length) return avisar(new Error("Escreva a mensagem e escolha quem vai receber."));
@@ -454,7 +589,34 @@ $("instalar").onclick = async () => { $("instalar").hidden = true; if (convite) 
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             };
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             </script></body></html>`;
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            const ICONES = {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            // Rostos dos humanoides: gerados uma única vez pela IA e guardados no D1. Se falhar, usa um desenho.
+const ROSTOS = {
+  a1: { cor: "#3b82f6", quem: "male humanoid android business director, navy suit and tie, short silver hair" },
+  a2: { cor: "#ec4899", quem: "female humanoid android executive secretary, elegant blazer, dark hair tied back, headset" },
+  a3: { cor: "#22c55e", quem: "female humanoid android data analyst, green blouse, thin glasses, short bob hair" },
+  a4: { cor: "#f59e0b", quem: "male humanoid android tax auditor, grey vest and tie, glasses, serious calm expression" },
+  a5: { cor: "#a855f7", quem: "male humanoid android lawyer, black suit, purple tie, neatly combed hair" },
+};
+
+async function rosto(env, id) {
+  const tipo = (t) => ({ "content-type": t, "cache-control": "public, max-age=" + (t === "image/jpeg" ? 604800 : 60) });
+  const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  try {
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS rostos (id TEXT PRIMARY KEY, imagem TEXT NOT NULL)").run();
+    const salvo = (await env.DB.prepare("SELECT imagem FROM rostos WHERE id = ?").bind(id).all()).results[0];
+    if (salvo) return new Response(bytes(salvo.imagem), { headers: tipo("image/jpeg") });
+    const r = await env.AI.run("@cf/black-forest-labs/flux-1-schnell", { steps: 6,
+      prompt: `Photorealistic head and shoulders portrait of a ${ROSTOS[id].quem}. Humanlike synthetic face with subtle panel seams and softly glowing eyes, friendly, looking at camera, modern futuristic office background, soft studio light, no text` });
+    if (r?.image) {
+      await env.DB.prepare("INSERT OR REPLACE INTO rostos (id, imagem) VALUES (?, ?)").bind(id, r.image).run();
+      return new Response(bytes(r.image), { headers: tipo("image/jpeg") });
+    }
+  } catch (e) { console.log("Rosto", id, e.message); }
+  const c = ROSTOS[id].cor;
+  return new Response(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#1e293b"/><path d="M14 100c2-22 18-30 36-30s34 8 36 30z" fill="${c}"/><rect x="43" y="60" width="14" height="14" fill="#94a3b8"/><rect x="28" y="18" width="44" height="50" rx="20" fill="#cbd5e1"/><path d="M28 38c0-30 44-30 44 0-8-10-36-10-44 0z" fill="#475569"/><rect x="35" y="37" width="30" height="10" rx="5" fill="#0f172a"/><circle cx="43" cy="42" r="3" fill="${c}"/><circle cx="57" cy="42" r="3" fill="${c}"/><path d="M42 57q8 5 16 0" stroke="#475569" stroke-width="2.5" fill="none"/><circle cx="28" cy="43" r="4" fill="${c}"/><circle cx="72" cy="43" r="4" fill="${c}"/></svg>`, { headers: tipo("image/svg+xml") });
+}
+
+const ICONES = {
   "/icon-192.png": "iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAIAAADdvvtQAAACvElEQVR42u3asVHrYBCFUXmHIXXoHjyENEMDTqiHhAbohIiQaohowCRGsP/uni99Ac/S0bVk+3A8nTfp1sIhEEACSAAJIAkgASSABJAEkAASQAJIAkgACSABJAEkgASQABJAEkACSAAJIAkgASSABJAEkAASQAJIAkgACSAB1LyH5w8HASABlDc/RgggAZR692OEABJAqQ9fRgggAZT62Y8RAkgApX70bIQAEkCp33wZIYAEkC/eAUINICYAEnAACaB6c2KEABJAqXczRgggAZT6MDV8hCyQAMoej8kjZIEEkNkACEeAnG+ABCVAzjRAaAIkgIyEEQJIAFWbh1EjZIEE0HrDMGeELJAAMgkAIQuQc2mBBC5A5gcgfAFy/iyQIB4NyPwAhDJAskAueiNkgW7s8+XRQRgHyO0zQAvNz14j1JJ1mB8B9Od3P0ZoCiDzA1Dzh69mxMP8eJ4HCHSAVjorP42NEbJARgigpPkxQhZIAKXOj3cxC+R5HqBGMhqMUHj/MkIWyAUAULXbZyNkgYzQbEBFn94tkPZnV3eEwvyYHwtkhAAyPxbICAHkoddLs0DGA6Ba1+jkW+m7CVfJ2+Xr+j9c3vf7I1f+xNPrvQUyP16meyABtPl6FSDvXxZILpiCgMwPQOp52YTjKAskgMxPzZdvgdQXkLuf9Q+CBVJTQOanxKGwQPpVh+Pp3P6ay/rlYY9XYYE2P5kFyFlc9E4oHCl8LdCU87fgpRWOkSzQ0vPT+10szI93MQu0+nXfeITCtWWELJBFHA9owqf+LUfIAqk+oCHzs+9/bJERskAqDmjU3U+/EbJAqgxo4MNXsxGyQNoa/qRV3sIEkASQABJAAkgCSAAJIAEkASSABJAAEkASQAJIAAkgCSABJIAEkASQABJAAkgCSAAJIAEkgCSABJAAEkASQPqnvgEujeK5Pz6eTAAAAABJRU5ErkJggg==",
   "/icon-512.png": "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",
 };
@@ -468,7 +630,9 @@ const MANIFESTO = JSON.stringify({
 export default {
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               async fetch(request, env) {
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   const url = new URL(request.url);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      if (url.pathname === "/manifest.webmanifest") return new Response(MANIFESTO, { headers: { "content-type": "application/manifest+json" } });
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      const face = url.pathname.match(/^\/rosto\/(a[1-5])$/);
+if (face) return rosto(env, face[1]);
+if (url.pathname === "/manifest.webmanifest") return new Response(MANIFESTO, { headers: { "content-type": "application/manifest+json" } });
 if (url.pathname === "/sw.js") return new Response('self.addEventListener("fetch", () => {});', { headers: { "content-type": "text/javascript", "cache-control": "no-cache" } });
 if (Object.hasOwn(ICONES, url.pathname)) return new Response(Uint8Array.from(atob(ICONES[url.pathname]), (c) => c.charCodeAt(0)), { headers: { "content-type": "image/png", "cache-control": "public, max-age=86400" } });
 if (!url.pathname.startsWith("/api/")) {
