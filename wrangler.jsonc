@@ -1,0 +1,12 @@
+{
+  "name": "atlas",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-25",
+  "workers_dev": true,
+  "preview_urls": false,
+  "ai": { "binding": "AI" },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "atlas-db", "database_id": "6065015d-0f7b-448d-bc91-b112839167fb" }
+  ],
+  "observability": { "enabled": true }
+}
