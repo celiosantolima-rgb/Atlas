@@ -1,4 +1,4 @@
-// ATLAS FINANCE AI - v0.7 (app instalável, escolha de quem responde, pesquisa online)
+// ATLAS FINANCE AI - v0.8 (app instalável, escolha de quem responde, pesquisa online, preços com reserva)
 // Obrigatório: binding D1 "DB" e Secret "SENHA" (12 caracteres ou mais).
 // Pesquisa online: notícias sem chave; opcional Secret TAVILY_KEY para pesquisar a web inteira.
 // IA: binding Workers AI "AI". Opcional: AI_PROVIDER ("anthropic" ou "openai"), AI_MODEL e AI_API_KEY.
@@ -18,7 +18,8 @@ const AGENTES = {
             "O usuário é o CEO, presidente e proprietário master do ATLAS, superior de toda a equipe. Trate-o por Presidente, siga as prioridades dele e preste contas a ele. Continue avisando riscos, discorde quando for preciso e nunca ajude em algo ilegal. " +
               "Você não executa operações financeiras. Só use cotações que forem fornecidas na mensagem: nunca invente números. " +
                 "Seja proativo: quando pedirem oportunidades, entregue até 3 candidatas dos dados fornecidos, cada uma com parecer (DESCARTAR, OBSERVAR ou VALE ESTUDAR), números, motivo e risco. " +
-                  "Se faltar uma fonte, diga em uma frase qual falta e entregue o que for possível. Não prometa lucro. Deixe claro o que é estimativa e que a decisão é do usuário.";
+                  "Se a mensagem for só um cumprimento, responda em uma ou duas frases, sem trazer outros assuntos. " +
+"Se faltar uma fonte, diga em uma frase qual falta e entregue o que for possível. Não prometa lucro. Deixe claro o que é estimativa e que a decisão é do usuário.";
 
                   const json = (dados, status = 200) =>
                     new Response(JSON.stringify(dados), {
@@ -104,16 +105,52 @@ const AGENTES = {
                                                                                                                                                                                                                                       ).join("\n");
                                                                                                                                                                                                                                       }
 
-                                                                                                                                                                                                                                      async function contextoMercado(env) {
-                                                                                                                                                                                                                                        try {
-                                                                                                                                                                                                                                            return "O sistema ATLAS acabou de buscar estes preços no CoinGecko, agora. Use-os quando o assunto for mercado ou investimento:\n" + (await buscarCriptos(env));
-                                                                                                                                                                                                                                              } catch (e) {
-                                                                                                                                                                                                                                                  console.log("Mercado", e.message);
-                                                                                                                                                                                                                                                      return "A busca de preços falhou agora. Se o assunto for mercado, avise isso e peça para tentar em um minuto.";
-                                                                                                                                                                                                                                                        }
-                                                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                                      // Cumprimento ou agradecimento: não precisa de pesquisa.
+const soConversa = (t) => /^(?:(?:oi|ol[áa]|bom dia|boa tarde|boa noite|tudo bem|tudo bom|obrigad[oa]|valeu|ok|certo|beleza|at[ée] (?:mais|logo)|a todos|pessoal|equipe|senhores)[\s,.!?]*)+$/i.test(String(t).trim());
+const falaDeMercado = (t) => /bitcoin|btc|ethereum|cripto|moeda|mercado|invest|pre[çc]o|cota[çc]|carteira|oportunidade|radar/i.test(String(t));
 
-                                                                                                                                                                                                                                                        // Pesquisa online. Sem chave: notícias (Google Notícias, com Bing de reserva). Com TAVILY_KEY: web inteira.
+// Fonte de reserva quando o CoinGecko falha.
+async function buscarCriptosReserva() {
+  const r = await fetch("https://api.coinpaprika.com/v1/tickers?quotes=BRL&limit=15", { headers: { accept: "application/json", "user-agent": "atlas-radar" }, cf: { cacheEverything: true, cacheTtlByStatus: { "200-299": 300 } } });
+  if (!r.ok) throw new Erro(502, `A fonte reserva não respondeu (código ${r.status}).`);
+  const pct = (v) => (typeof v === "number" ? v.toFixed(1) + "%" : "sem dado");
+  return (await r.json()).filter((c) => c.quotes?.BRL).sort((a, b) => a.rank - b.rank).slice(0, 15).map((c) => {
+    const q = c.quotes.BRL;
+    return `${c.name} (${c.symbol}): R$ ${q.price}; 24h ${pct(q.percent_change_24h)}; 7d ${pct(q.percent_change_7d)}; 30d ${pct(q.percent_change_30d)}; valor de mercado R$ ${q.market_cap}; volume 24h R$ ${q.volume_24h}`;
+  }).join("\n");
+}
+
+// Tenta CoinGecko, depois CoinPaprika e, por último, os preços salvos (com o horário).
+async function obterPrecos(env) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS precos (id INTEGER PRIMARY KEY, fonte TEXT NOT NULL, dados TEXT NOT NULL, quando TEXT NOT NULL)").run();
+  for (const [fonte, buscar] of [["CoinGecko", () => buscarCriptos(env)], ["CoinPaprika", buscarCriptosReserva]]) {
+    try {
+      const dados = await buscar();
+      if (!dados) continue;
+      const quando = new Date().toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" });
+      await env.DB.prepare("INSERT OR REPLACE INTO precos (id, fonte, dados, quando) VALUES (1, ?, ?, ?)").bind(fonte, dados, quando).run();
+      return { fonte, dados, quando, antigo: false };
+    } catch (e) { console.log("Mercado", fonte, e.message); }
+  }
+  const { results } = await env.DB.prepare("SELECT fonte, dados, quando FROM precos WHERE id = 1").all();
+  if (results[0]) return { ...results[0], antigo: true };
+  throw new Erro(502, "As fontes de preços não responderam. Aguarde um minuto e tente de novo.");
+}
+
+async function contextoMercado(env, pergunta) {
+  if (!falaDeMercado(pergunta)) return "";
+  try {
+    const p = await obterPrecos(env);
+    return (p.antigo
+      ? `As fontes de preços falharam agora. Estes são os últimos preços salvos, de ${p.quando} (${p.fonte}). Avise que não são de agora:\n`
+      : `Preços de criptomoedas buscados agora no ${p.fonte}:\n`) + p.dados;
+  } catch (e) {
+    console.log("Mercado", e.message);
+    return "A busca de preços de criptomoedas falhou agora. Só mencione isso se o pedido depender de cotação.";
+  }
+}
+
+// Pesquisa online. Sem chave: notícias (Google Notícias, com Bing de reserva). Com TAVILY_KEY: web inteira.
 async function pesquisar(env, consulta) {
   const q = String(consulta).replace(/^Para: [^\n]*\n\n/, "").replace(/\s+/g, " ").trim().slice(0, 200);
   if (!q) return [];
@@ -149,6 +186,7 @@ async function pesquisar(env, consulta) {
 }
 
 async function contextoOnline(env, consulta) {
+  if (soConversa(String(consulta).replace(/^Para: [^\n]*\n\n/, ""))) return { texto: "", fontes: "" };
   const achados = await pesquisar(env, consulta);
   if (!achados.length) return { texto: "A pesquisa online não retornou resultados agora. Não invente fatos atuais e avise se isso fizer falta.", fontes: "" };
   return {
@@ -175,7 +213,7 @@ if (!texto) {
                                                                                                                                                                                                                                                                       const fecho = agente === "a2" && fechar ? " Você fecha a reunião: resuma em poucas linhas o que cada colega disse, o parecer do Diretor e os próximos passos." : "";
                                                                                                                                                                                                                                                                         const online = await contextoOnline(env, texto);
 const fala = await perguntarIA(env,
-                                                                                                                                                                                                                                                                            `Você é ${a.nome}, do ATLAS, numa reunião com toda a equipe. ${a.papel} ${REGRAS} Fale só pela sua função, sem repetir os colegas e sem escrever falas deles.${fecho}\n\n${await contextoMercado(env)}\n\n${online.texto}`,
+                                                                                                                                                                                                                                                                            `Você é ${a.nome}, do ATLAS, numa reunião com toda a equipe. ${a.papel} ${REGRAS} Fale só pela sua função, sem repetir os colegas e sem escrever falas deles.${fecho}\n\n${await contextoMercado(env, texto)}\n\n${online.texto}`,
                                                                                                                                                                                                                                                                                 [{ role: "user", content: `Ata recente:\n${ata}\n\nPedido atual do Presidente: ${texto}\n\nDê agora a sua contribuição.` }]);
                                                                                                                                                                                                                                                                                   const resposta = `${a.nome.toUpperCase()}\n${fala}${online.fontes}`;
                                                                                                                                                                                                                                                                                     await gravar.bind("sala", "agente", resposta).run();
@@ -189,7 +227,8 @@ const fala = await perguntarIA(env,
 }
 
 async function radar(env) {
-                                                                                                                                                                                                                                                                                        const dados = await buscarCriptos(env);
+                                                                                                                                                                                                                                                                                        const precos = await obterPrecos(env);
+const dados = (precos.antigo ? `ATENÇÃO: preços salvos de ${precos.quando}, não são de agora.\n` : "") + precos.dados;
                                                                                                                                                                                                                                                                                           const consultar = (id, pedido) => perguntarIA(env,
                                                                                                                                                                                                                                                                                               `Você é ${AGENTES[id].nome}, do ATLAS. ${AGENTES[id].papel} ${REGRAS} Use somente os dados fornecidos como preços atuais.`,
                                                                                                                                                                                                                                                                                                   [{ role: "user", content: pedido }]);
@@ -202,7 +241,7 @@ async function radar(env) {
                                                                                                                                                                                                                                                                                                                   const parecer = await consultar("a1", `Perfil: ${PERFIL}. Para cada moeda da análise, dê um parecer: DESCARTAR, OBSERVAR ou VALE ESTUDAR, com o principal motivo e o principal risco. Não prometa lucro.\nAnálise:\n${analise}\nFiscal:\n${fiscal}\nJurídico:\n${juridico}`);
 
                                                                                                                                                                                                                                                                                                                     const quando = new Date().toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" });
-                                                                                                                                                                                                                                                                                                                      return `RADAR DE CRIPTOMOEDAS - ${quando}\nPerfil: ${PERFIL} | Fonte: CoinGecko\n\n` +
+                                                                                                                                                                                                                                                                                                                      return `RADAR DE CRIPTOMOEDAS - ${quando}\nPerfil: ${PERFIL} | Fonte: ${precos.fonte}${precos.antigo ? " (preços de " + precos.quando + ")" : ""}\n\n` +
                                                                                                                                                                                                                                                                                                                           `PARECER DO DIRETOR\n${parecer}\n\nANÁLISE\n${analise}\n\nFISCAL\n${fiscal}\n\nJURÍDICO\n${juridico}\n\n` +
                                                                                                                                                                                                                                                                                                                               "Análise gerada por IA para uso próprio. Não garante resultado; a decisão é sua.";
                                                                                                                                                                                                                                                                                                                               }
@@ -250,7 +289,7 @@ async function radar(env) {
                                                                                                                                                                                                                                                                                                                                                                                                                                             const mensagens = antigas.map((m) => ({ role: m.autor === "usuario" ? "user" : "assistant", content: m.texto }));
                                                                                                                                                                                                                                                                                                                                                                                                                                                 mensagens.push({ role: "user", content: texto });
                                                                                                                                                                                                                                                                                                                                                                                                                                                     const a = AGENTES[agente];
-                                                                                                                                                                                                                                                                                                                                                                                                                                                        const mercado = await contextoMercado(env);
+                                                                                                                                                                                                                                                                                                                                                                                                                                                        const mercado = await contextoMercado(env, texto);
                                                                                                                                                                                                                                                                                                                                                                                                                                                             const online = await contextoOnline(env, texto);
 const resposta = (await perguntarIA(env, `Você é ${a.nome}, do ATLAS. ${a.papel} ${REGRAS}\n\n${mercado}\n\n${online.texto}`, mensagens)) + online.fontes;
 
@@ -301,7 +340,7 @@ if (rota === "POST /api/reuniao") {
 #equipe button{width:auto;margin:0;background:#1e293b;color:#e2e8f0}
 #equipe button.on{background:#16a34a;color:#fff;border-color:#4ade80}
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         </style></head><body>
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <h2>ATLAS v0.7</h2>
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <h2>ATLAS v0.8</h2>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <form id="entrar"><input id="senha" type="password" placeholder="Senha" required><button>Entrar</button></form>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <div id="app" hidden><button id="radar" type="button">Radar de criptomoedas</button><select id="agente"></select><div id="equipe"></div><div id="log"></div>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <form id="enviar"><textarea id="texto" rows="3" maxlength="4000" placeholder="Sua mensagem" required></textarea><button id="botao">Enviar e responder agora</button></form>
