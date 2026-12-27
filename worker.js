@@ -1,4 +1,4 @@
-// ATLAS FINANCE AI - v1.6 (olho na senha; cotação de ações e pesquisa por empresa; delegação entre colaboradores; conselho de IAs externas; respostas recolhidas; barra flutuante; 7 colaboradores; escritório com humanoides, arquivo de conversas, teste das buscas)
+// ATLAS FINANCE AI - v1.7 (respostas sem anexos; olho na senha; cotação de ações e pesquisa por empresa; delegação entre colaboradores; conselho de IAs externas; respostas recolhidas; barra flutuante; 7 colaboradores; escritório com humanoides, arquivo de conversas, teste das buscas)
 // Obrigatório: binding D1 "DB" e Secret "SENHA" (12 caracteres ou mais).
 // Pesquisa online: notícias sem chave; opcional Secret TAVILY_KEY para pesquisar a web inteira.
 // IA: binding Workers AI "AI". Opcional: AI_PROVIDER ("anthropic" ou "openai"), AI_MODEL e AI_API_KEY.
@@ -17,7 +17,8 @@ const AGENTES = {
           const PERFIL = "moderado";
 
           const REGRAS = "Responda em português do Brasil, de forma clara e curta. " +
-            "Vá direto ao ponto, em no máximo 8 linhas, sem asteriscos nem introduções, salvo se pedirem um documento ou mais detalhes. " +
+            "Não acrescente listas de fontes, links nem avisos repetidos no fim da resposta. " +
+"Vá direto ao ponto, em no máximo 8 linhas, sem asteriscos nem introduções, salvo se pedirem um documento ou mais detalhes. " +
 "O usuário é o CEO, presidente e proprietário master do ATLAS, superior de toda a equipe. Trate-o por Presidente, siga as prioridades dele e preste contas a ele. Continue avisando riscos, discorde quando for preciso e nunca ajude em algo ilegal. " +
               "Você não executa operações financeiras. Só use cotações que forem fornecidas na mensagem: nunca invente números. " +
                 "Seja proativo: quando pedirem oportunidades, entregue até 3 candidatas dos dados fornecidos, cada uma com parecer (DESCARTAR, OBSERVAR ou VALE ESTUDAR), números, motivo e risco. " +
@@ -293,7 +294,16 @@ async function pesquisarTudo(env, consulta) {
   return pesquisar(env, texto.split(/\s+/).filter((w) => w.length > 4).slice(-3).join(" "));
 }
 
+// Só pesquisa quando o assunto é financeiro ou cita uma empresa (evita notícias sem relação).
+function precisaPesquisa(consulta) {
+  const t = String(consulta).replace(/^Para: [^\n]*\n\n/, "");
+  if (/a[çc][ãa]o|a[çc][õo]es|bolsa|cripto|bitcoin|invest|mercado|empresa|balan[çc]o|d[óo]lar|juros|selic|infla[çc]|imposto|tribut|receita federal|fundo|tesouro|dividendo|cota[çc]|pre[çc]o|not[íi]cia|pesquis|oportunidade|golpe|dom[íi]nio|lei\b/i.test(t)) return true;
+  // Nome próprio no meio da frase, ou código de ação.
+  return /[\p{Ll},]\s+(?!Presidente|Diretor|Secret|Analista|Auditor|Advogad|Gestor|Intelig|ATLAS)\p{Lu}\p{Ll}{2,}/u.test(t) || /\b[A-Za-z]{4}(3|4|11)\b/.test(t);
+}
+
 async function contextoOnline(env, consulta) {
+  if (!precisaPesquisa(consulta)) return { texto: "", fontes: "" };
   if (soConversa(String(consulta).replace(/^Para: [^\n]*\n\n/, ""))) return { texto: "", fontes: "" };
   const achados = await pesquisarTudo(env, consulta);
   if (!achados.length) return { texto: "A pesquisa online não retornou resultados agora. Não invente fatos atuais e avise se isso fizer falta.", fontes: "" };
@@ -326,7 +336,7 @@ const mercado = await contextoMercado(env, texto);
 const fala = await perguntarIA(env,
                                                                                                                                                                                                                                                                             `Você é ${a.nome}, do ATLAS, numa reunião com toda a equipe. ${a.papel} ${REGRAS} Fale só pela sua função, sem repetir os colegas e sem escrever falas deles.${fecho}\n\n${mercado.texto}\n\n${online.texto}`,
                                                                                                                                                                                                                                                                                 [{ role: "user", content: `Ata recente:\n${ata}\n\nPedido atual do Presidente: ${texto}\n\nDê agora a sua contribuição.` }]);
-                                                                                                                                                                                                                                                                                  const resposta = `${a.nome.toUpperCase()}\n${fala}${mercado.cotacao}${online.fontes}`;
+                                                                                                                                                                                                                                                                                  const resposta = `${a.nome.toUpperCase()}\n${fala}`;
                                                                                                                                                                                                                                                                                     await gravar.bind("sala", "agente", resposta).run();
                                                                                                                                                                                                                                                                                       return resposta;
                                                                                                                                                                                                                                                                                       }
@@ -350,7 +360,7 @@ async function conselho(env, texto) {
     }
   }));
   if (!opinioes.some((o) => o.ok)) throw new Erro(502, "Nenhuma IA externa respondeu. Tente de novo em um minuto.");
-  return "CONSELHO DE IAs EXTERNAS\n" + opinioes.map((o) => o.nome + ": " + o.fala).join("\n\n") + mercado.cotacao + online.fontes;
+  return "CONSELHO DE IAs EXTERNAS\n" + opinioes.map((o) => o.nome + ": " + o.fala).join("\n\n");
 }
 
 // Delegação: responsável faz, colega revisa, responsável ajusta e o Diretor entrega o melhor.
@@ -371,7 +381,7 @@ async function delegar(env, passo, texto, resp, colega) {
   const fala = await perguntarIA(env, `Você é ${AGENTES[id].nome}, do ATLAS. ${AGENTES[id].papel} ${REGRAS}\n\n${mercado.texto}\n\n${online.texto}`,
     [{ role: "user", content: `Pedido do Presidente: ${texto}\n\n${anteriores ? "Conversa da equipe até agora:\n" + anteriores + "\n\n" : ""}Sua tarefa: ${tarefa}` }]);
   const destino = passo === 1 ? `para ${C.nome}` : passo === 2 ? `para ${R.nome}` : passo === 3 ? "para o Diretor" : "para o Presidente";
-  const resposta = `${AGENTES[id].nome.toUpperCase()}\n(${destino})\n${fala}` + (passo === 4 ? mercado.cotacao + online.fontes : "");
+  const resposta = `${AGENTES[id].nome.toUpperCase()}\n(${destino})\n${fala}`;
   await gravar.bind("sala", "agente", resposta).run();
   return resposta;
 }
@@ -448,7 +458,7 @@ const parecer = await consultar("a1", `Perfil: ${PERFIL}. Para cada moeda da an�
                                                                                                                                                                                                                                                                                                                                                                                                                                                     const a = AGENTES[agente];
                                                                                                                                                                                                                                                                                                                                                                                                                                                         const mercado = await contextoMercado(env, texto);
                                                                                                                                                                                                                                                                                                                                                                                                                                                             const online = await contextoOnline(env, texto);
-const resposta = (await perguntarIA(env, `Você é ${a.nome}, do ATLAS. ${a.papel} ${REGRAS}\n\n${mercado.texto}\n\n${online.texto}`, mensagens)) + mercado.cotacao + online.fontes;
+const resposta = (await perguntarIA(env, `Você é ${a.nome}, do ATLAS. ${a.papel} ${REGRAS}\n\n${mercado.texto}\n\n${online.texto}`, mensagens));
 
                                                                                                                                                                                                                                                                                                                                                                                                                                                                 const gravar = env.DB.prepare("INSERT INTO mensagens (agente, autor, texto) VALUES (?, ?, ?)");
                                                                                                                                                                                                                                                                                                                                                                                                                                                                     await env.DB.batch([gravar.bind(agente, "usuario", texto), gravar.bind(agente, "agente", resposta)]);
@@ -572,7 +582,7 @@ if (rota === "POST /api/reuniao") {
 #doca #topo{flex:.6}#doca #delegar{background:#2563eb}
 #aviso{margin:4px 0;max-height:30vh;overflow:auto;font-size:13px}#aviso:empty{display:none}
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         </style></head><body>
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <h2>ATLAS v1.6 · Escritório</h2>
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <h2>ATLAS v1.7 · Escritório</h2>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <form id="entrar"><div style="display:flex;gap:6px"><input id="senha" type="password" placeholder="Senha" autocapitalize="off" autocorrect="off" spellcheck="false" required><button id="olho" type="button" aria-label="Mostrar senha" style="width:56px">👁</button></div><button>Entrar</button></form>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <div id="app" hidden><button id="radar" type="button">Radar de criptomoedas</button><select id="agente"></select><div class="barra"><button id="arquivar" type="button">Arquivar conversa</button><button id="arquivos" type="button">Arquivos</button><button id="testar" type="button">Testar buscas</button></div><div id="lista"></div><div id="log"></div>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <div id="doca"><p id="aviso" style="white-space:pre-wrap"></p><div id="equipe"></div>
@@ -595,7 +605,12 @@ if (rota === "POST /api/reuniao") {
 function mostrar(autor, texto) {
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           const e = document.createElement("div");
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             e.className = autor;
-const limpo = texto.split("**").join("");
+let limpo = texto.split("**").join("");
+if (autor === "agente") {
+  const q = String.fromCharCode(10) + String.fromCharCode(10);
+  const cortes = ["Cotação (", "Ações (podem ter atraso):", "Resultados da pesquisa online:"].map((m) => limpo.indexOf(q + m)).filter((i) => i >= 0);
+  if (cortes.length) limpo = limpo.slice(0, Math.min(...cortes));
+}
 const corpo = document.createElement("span"); corpo.className = "corpo"; corpo.textContent = limpo; e.appendChild(corpo);
 if (autor === "agente") {
   const primeira = texto.split("\\n")[0];
