@@ -1,4 +1,4 @@
-// ATLAS FINANCE AI - v1.3 (conselho de IAs externas; respostas recolhidas; barra flutuante; 7 colaboradores; escritório com humanoides, arquivo de conversas, teste das buscas)
+// ATLAS FINANCE AI - v1.4 (delegação entre colaboradores; conselho de IAs externas; respostas recolhidas; barra flutuante; 7 colaboradores; escritório com humanoides, arquivo de conversas, teste das buscas)
 // Obrigatório: binding D1 "DB" e Secret "SENHA" (12 caracteres ou mais).
 // Pesquisa online: notícias sem chave; opcional Secret TAVILY_KEY para pesquisar a web inteira.
 // IA: binding Workers AI "AI". Opcional: AI_PROVIDER ("anthropic" ou "openai"), AI_MODEL e AI_API_KEY.
@@ -301,6 +301,29 @@ async function conselho(env, texto) {
   return "CONSELHO DE IAs EXTERNAS\n" + opinioes.map((o) => o.nome + ": " + o.fala).join("\n\n") + mercado.cotacao + online.fontes;
 }
 
+// Delegação: responsável faz, colega revisa, responsável ajusta e o Diretor entrega o melhor.
+const COLEGA = { a1: "a3", a2: "a3", a3: "a7", a4: "a5", a5: "a4", a6: "a3", a7: "a6" };
+
+async function delegar(env, passo, texto, resp, colega) {
+  const gravar = env.DB.prepare("INSERT INTO mensagens (agente, autor, texto) VALUES (?, ?, ?)");
+  const R = AGENTES[resp], C = AGENTES[colega];
+  if (passo === 1) await gravar.bind("sala", "usuario", `Para: ${R.nome}\n\n${texto}`).run();
+  const anteriores = passo === 1 ? "" : (await ultimas(env, "sala", passo - 1)).map((m) => m.texto.slice(0, 1800)).join("\n\n");
+  const [id, tarefa] = [
+    [resp, `O Presidente pediu a você. Faça sua primeira versão e diga o que quer que ${C.nome} confira.`],
+    [colega, `Seu colega ${R.nome} pediu sua ajuda. Converse com ele: aponte o que concorda, o que corrige e o que acrescenta.`],
+    [resp, `Responda ao seu colega ${C.nome} e entregue ao Diretor de Negócios a versão revisada.`],
+    ["a1", `A equipe entregou o trabalho. Devolva ao Presidente a melhor resposta. Comece com VEREDITO: e depois o motivo, o principal risco e o próximo passo. Se faltar dado para decidir, diga qual.`],
+  ][passo - 1];
+  const [mercado, online] = await Promise.all([contextoMercado(env, texto), contextoOnline(env, texto)]);
+  const fala = await perguntarIA(env, `Você é ${AGENTES[id].nome}, do ATLAS. ${AGENTES[id].papel} ${REGRAS}\n\n${mercado.texto}\n\n${online.texto}`,
+    [{ role: "user", content: `Pedido do Presidente: ${texto}\n\n${anteriores ? "Conversa da equipe até agora:\n" + anteriores + "\n\n" : ""}Sua tarefa: ${tarefa}` }]);
+  const destino = passo === 1 ? `para ${C.nome}` : passo === 2 ? `para ${R.nome}` : passo === 3 ? "para o Diretor" : "para o Presidente";
+  const resposta = `${AGENTES[id].nome.toUpperCase()}\n(${destino})\n${fala}` + (passo === 4 ? mercado.cotacao + online.fontes : "");
+  await gravar.bind("sala", "agente", resposta).run();
+  return resposta;
+}
+
 function destinatarios(para) {
   const ids = Array.isArray(para) ? Object.keys(AGENTES).filter((id) => para.includes(id)) : [];
   if (!ids.length || ids.length === Object.keys(AGENTES).length) return "";
@@ -404,6 +427,15 @@ if (rota.endsWith("/api/arquivar") || url.pathname.startsWith("/api/arquivo")) {
   }
 }
 
+if (rota === "POST /api/delegar") {
+  const texto = typeof corpo.texto === "string" ? corpo.texto.trim() : "";
+  const { passo, responsavel, colega } = corpo;
+  if (!texto || texto.length > 4000) throw new Erro(400, "Escreva de 1 a 4000 caracteres.");
+  if (![1, 2, 3, 4].includes(passo) || !Object.hasOwn(AGENTES, responsavel)) throw new Erro(400, "Pedido inválido.");
+  const par = Object.hasOwn(AGENTES, colega) && colega !== responsavel ? colega : COLEGA[responsavel];
+  return json({ resposta: await delegar(env, passo, texto, responsavel, par), colega: par });
+}
+
 if (rota === "POST /api/conselho") {
   let texto = typeof corpo.texto === "string" ? corpo.texto.trim() : "";
   if (texto.length > 4000) throw new Erro(400, "Escreva de 1 a 4000 caracteres.");
@@ -485,15 +517,15 @@ if (rota === "POST /api/reuniao") {
 #doca .linha{display:flex;gap:6px}
 #doca .linha button{margin:0;padding:8px 4px;font-size:13px;background:#334155}
 #doca #extras{display:flex;gap:6px;flex:4}#doca #extras[hidden]{display:none}
-#doca #topo{flex:1}
+#doca #topo{flex:.6}#doca #delegar{background:#2563eb}
 #aviso{margin:4px 0;max-height:30vh;overflow:auto;font-size:13px}#aviso:empty{display:none}
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         </style></head><body>
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <h2>ATLAS v1.3 · Escritório</h2>
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <h2>ATLAS v1.4 · Escritório</h2>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <form id="entrar"><input id="senha" type="password" placeholder="Senha" required><button>Entrar</button></form>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <div id="app" hidden><button id="radar" type="button">Radar de criptomoedas</button><select id="agente"></select><div class="barra"><button id="arquivar" type="button">Arquivar conversa</button><button id="arquivos" type="button">Arquivos</button><button id="testar" type="button">Testar buscas</button></div><div id="lista"></div><div id="log"></div>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <div id="doca"><p id="aviso" style="white-space:pre-wrap"></p><div id="equipe"></div>
 <form id="enviar"><textarea id="texto" rows="2" maxlength="4000" placeholder="Sua mensagem" required></textarea><button id="botao">Enviar</button></form>
-<div class="linha"><div id="extras"><button id="so" type="button">Só enviar</button><button id="pedir" type="button">Pedir resposta</button><button id="conselho" type="button">Outras IAs</button></div><button id="topo" type="button">▲ Topo</button></div></div></div>
+<div class="linha"><div id="extras"><button id="delegar" type="button">Delegar</button><button id="so" type="button">Só enviar</button><button id="pedir" type="button">Pedir</button><button id="conselho" type="button">Outras IAs</button></div><button id="topo" type="button">▲</button></div></div></div>
 <button id="instalar" type="button" hidden>Instalar como app</button>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <p id="erro-login"></p>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <script>
@@ -554,7 +586,7 @@ montarEquipe(equipe);
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   } catch (e) { avisar(e); }
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   };
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   $("agente").onchange = () => { modo(); historico().catch(avisar); };
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  const travar = (v) => { if (!v) trabalhando(""); $("conselho").disabled = $("arquivar").disabled = $("arquivos").disabled = $("testar").disabled = v; $("botao").disabled = $("radar").disabled = $("agente").disabled = $("so").disabled = $("pedir").disabled = v; };
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  const travar = (v) => { if (!v) trabalhando(""); $("delegar").disabled = $("conselho").disabled = $("arquivar").disabled = $("arquivos").disabled = $("testar").disabled = v; $("botao").disabled = $("radar").disabled = $("agente").disabled = $("so").disabled = $("pedir").disabled = v; };
 const escolhidos = () => ["a6", "a3", "a4", "a5", "a7", "a1", "a2"].filter((id) => document.querySelector('#equipe [data-id="' + id + '"].on'));
 function modo() { const sala = $("agente").value === "sala"; $("equipe").hidden = !sala; $("extras").hidden = !sala; }
 function montarEquipe(equipe) {
@@ -612,6 +644,26 @@ $("conselho").onclick = async () => {
   const texto = $("texto").value.trim();
   travar(true); $("aviso").textContent = "Consultando outras IAs, aguarde...";
   try { await chamar("/api/conselho", { texto }); await historico(); $("texto").value = ""; $("aviso").textContent = ""; } catch (e) { avisar(e); }
+  travar(false);
+};
+$("delegar").onclick = async () => {
+  const texto = $("texto").value.trim(), ids = escolhidos();
+  if (!texto) return avisar(new Error("Escreva o pedido."));
+  if (!ids.length || ids.length > 2) return avisar(new Error("Para delegar, marque um colaborador (ou dois: quem faz e quem ajuda). Toque em Todos para desmarcar."));
+  // Com o Diretor marcado junto, o outro faz o trabalho, pois o Diretor já fecha no final.
+  const responsavel = ids.find((id) => id !== "a1") || ids[0];
+  let colega = ids.find((id) => id !== responsavel && id !== "a1");
+  travar(true);
+  try {
+    for (let passo = 1; passo <= 4; passo++) {
+      $("aviso").textContent = ["Fazendo a primeira versão", "Reunindo com o colega", "Revisando", "Diretor decidindo"][passo - 1] + "... (" + passo + " de 4)";
+      trabalhando(passo === 4 ? "a1" : passo === 2 ? (colega || "") : responsavel);
+      colega = (await chamar("/api/delegar", { passo, texto, responsavel, colega })).colega;
+      await historico(); $("texto").value = "";
+    }
+    const botoes = $("log").querySelectorAll(".mais"); if (botoes.length) botoes[botoes.length - 1].click();
+    $("aviso").textContent = "";
+  } catch (e) { avisar(e); }
   travar(false);
 };
 $("so").onclick = async () => {
