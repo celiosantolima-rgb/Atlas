@@ -1,4 +1,4 @@
-// ATLAS FINANCE AI - v1.1 (barra flutuante; 7 colaboradores; escritório com humanoides, arquivo de conversas, teste das buscas)
+// ATLAS FINANCE AI - v1.2 (respostas recolhidas; barra flutuante; 7 colaboradores; escritório com humanoides, arquivo de conversas, teste das buscas)
 // Obrigatório: binding D1 "DB" e Secret "SENHA" (12 caracteres ou mais).
 // Pesquisa online: notícias sem chave; opcional Secret TAVILY_KEY para pesquisar a web inteira.
 // IA: binding Workers AI "AI". Opcional: AI_PROVIDER ("anthropic" ou "openai"), AI_MODEL e AI_API_KEY.
@@ -433,6 +433,8 @@ if (rota === "POST /api/reuniao") {
 @keyframes respira{50%{transform:translateY(-2px)}}
 @keyframes fala{to{transform:scale(1.08)}}
 #log .foto{width:40px;height:40px;border-radius:50%;object-fit:cover;vertical-align:middle;margin-right:8px}
+#log .corpo.recolhido{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:6;overflow:hidden}
+#log .mais{width:auto;margin:6px 0 0;padding:6px 14px;font-size:13px;background:#334155}
 .barra{display:flex;gap:8px}.barra button{background:#334155;font-size:14px}
 #doca{position:fixed;left:0;right:0;bottom:0;background:#0b1224;border-top:1px solid #334155;padding:6px 8px calc(6px + env(safe-area-inset-bottom));box-shadow:0 -6px 18px #0008;z-index:10}
 #doca #equipe{display:flex;overflow-x:auto;gap:6px;padding:2px;border:0;background:none}
@@ -449,7 +451,7 @@ if (rota === "POST /api/reuniao") {
 #doca #topo{flex:1}
 #aviso{margin:4px 0;max-height:30vh;overflow:auto;font-size:13px}#aviso:empty{display:none}
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         </style></head><body>
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <h2>ATLAS v1.1 · Escritório</h2>
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <h2>ATLAS v1.2 · Escritório</h2>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <form id="entrar"><input id="senha" type="password" placeholder="Senha" required><button>Entrar</button></form>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <div id="app" hidden><button id="radar" type="button">Radar de criptomoedas</button><select id="agente"></select><div class="barra"><button id="arquivar" type="button">Arquivar conversa</button><button id="arquivos" type="button">Arquivos</button><button id="testar" type="button">Testar buscas</button></div><div id="lista"></div><div id="log"></div>
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         <div id="doca"><p id="aviso" style="white-space:pre-wrap"></p><div id="equipe"></div>
@@ -471,11 +473,23 @@ if (rota === "POST /api/reuniao") {
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         let time = [];
 function mostrar(autor, texto) {
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           const e = document.createElement("div");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            e.className = autor; e.textContent = texto.split("**").join("");
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            e.className = autor;
+const limpo = texto.split("**").join("");
+const corpo = document.createElement("span"); corpo.className = "corpo"; corpo.textContent = limpo; e.appendChild(corpo);
 if (autor === "agente") {
   const primeira = texto.split("\\n")[0];
   const dono = time.find((a) => a.nome.toUpperCase() === primeira) || time.find((a) => a.id === $("agente").value);
   if (dono) { const img = document.createElement("img"); img.src = "/rosto/" + dono.id; img.alt = dono.nome; img.className = "foto"; e.prepend(img); }
+}
+if (autor === "agente" && (limpo.length > 280 || limpo.split(String.fromCharCode(10)).length > 6)) {
+  corpo.classList.add("recolhido");
+  const mais = document.createElement("button"); mais.type = "button"; mais.className = "mais"; mais.textContent = "Ver mais ▼";
+  mais.onclick = () => {
+    const fechado = corpo.classList.toggle("recolhido");
+    mais.textContent = fechado ? "Ver mais ▼" : "Ver menos ▲";
+    if (fechado) e.scrollIntoView({ block: "nearest" });
+  };
+  e.appendChild(mais);
 }
 $("log").appendChild(e);
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               e.scrollIntoView({ block: "nearest" });
